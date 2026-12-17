@@ -564,6 +564,63 @@ def scrape_flags(blobs: list[bytes], pattern: re.Pattern) -> list[str]:
 
 
 # ===========================================================================
+# LIBRARY ENTRY (used by the unified dispatcher solve.py)
+# ===========================================================================
+def solve_wpa2(path, wordlist=None, passphrase=None, ssid=None,
+               flag_format=None):
+    """Crack + decrypt a WPA2 capture and return the flag.
+
+    Returns a dict {flag, all_flags, ssid, passphrase, decrypted, protected}.
+    Raises ValueError on an unrecoverable problem. This reuses the same
+    building blocks as main(); main()'s behaviour is unchanged.
+    """
+    if not _HAVE_CRYPTO:
+        raise ValueError("needs the 'cryptography' package")
+    if not wordlist and not passphrase:
+        raise ValueError("WPA2 needs a wordlist or a known passphrase")
+    if flag_format is None:
+        flag_re = DEFAULT_FLAG_RE
+    elif isinstance(flag_format, bytes):
+        flag_re = re.compile(flag_format)
+    else:
+        flag_re = re.compile(flag_format.encode())
+
+    pkts = read_capture(path)
+    frames = [fr for p in pkts if (fr := to_dot11(p)) is not None and len(fr) >= 10]
+    ssid = ssid or find_ssid(frames)
+    if not ssid:
+        raise ValueError("no SSID in capture; pass ssid=")
+    hs = build_handshake(parse_eapol(frames), ssid)
+    if passphrase:
+        ptk = mic_matches(passphrase, hs)
+        if ptk is None:
+            raise ValueError("passphrase does not match the handshake MIC")
+        pw = passphrase
+    else:
+        pw, ptk = crack(hs, wordlist)
+        if pw is None:
+            raise ValueError("passphrase not found in wordlist")
+
+    dec = CcmpDecryptor(ptk[32:48])
+    plaintexts, payloads, n_ok, n_prot = [], [], 0, 0
+    for fr in frames:
+        if fc_type(fr) == 2 and fc_protected(fr):
+            n_prot += 1
+            pt = dec.decrypt(fr)
+            if pt is None:
+                continue
+            n_ok += 1
+            plaintexts.append(pt)
+            pl = l3_payload(pt)
+            if pl:
+                payloads.append(pl)
+    flags = scrape_flags(payloads + plaintexts, flag_re)
+    return {"flag": flags[0] if flags else None, "all_flags": flags,
+            "ssid": ssid, "passphrase": pw, "decrypted": n_ok,
+            "protected": n_prot}
+
+
+# ===========================================================================
 # MAIN
 # ===========================================================================
 def main(argv: Optional[list[str]] = None) -> int:
